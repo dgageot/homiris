@@ -25,7 +25,7 @@ from pytest_homeassistant_custom_component.components.diagnostics import (
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 
-from .conftest import HOMEPAGE, TOKEN_URL, mock_api
+from .conftest import CONNECT_URL, HOMEPAGE, HOMEPAGE_URL, TOKEN_URL, mock_api
 
 
 async def setup_entry(hass: HomeAssistant, entry: MockConfigEntry) -> None:
@@ -160,6 +160,43 @@ async def test_entities_follow_the_payload(
     await hass.async_block_till_done()
 
     assert hass.states.get(temperature).state == STATE_UNAVAILABLE
+
+
+async def test_reconnects_after_a_rejected_session(
+    hass: HomeAssistant,
+    api: AiohttpClientMocker,
+    entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Polling recovers from session expiry without asking for credentials."""
+    await setup_entry(hass, entry)
+    alarm_state = "sensor.homiris_123456_alarm_state"
+
+    api.clear_requests()
+    api.get(HOMEPAGE_URL, status=403, text="SESSION_EXPIREE")
+    api.post(TOKEN_URL, json={"access_token": "new-access-token"})
+    new_homepage_url = HOMEPAGE_URL.removesuffix("session-id") + "replacement-session-id"
+    api.post(CONNECT_URL, json={"idSession": "replacement-session-id"})
+    api.get(new_homepage_url, status=403)
+
+    freezer.tick(timedelta(minutes=5))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(alarm_state).state == STATE_UNAVAILABLE
+    assert [(method, str(url)) for method, url, _, _ in api.mock_calls] == [
+        ("GET", HOMEPAGE_URL),
+        ("POST", TOKEN_URL),
+        ("POST", CONNECT_URL),
+        ("GET", new_homepage_url),
+    ]
+
+    mock_api(api)
+    freezer.tick(timedelta(minutes=5))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    assert hass.states.get(alarm_state).state == "armed_away"
+    assert not hass.config_entries.flow.async_progress()
 
 
 async def test_expired_credentials_ask_for_reauthentication(
